@@ -1,0 +1,391 @@
+//! A program to start, and starting it with `posix_spawn`.
+
+use std::ffi::c_int;
+
+use rattle_process_core::cstr::{self, ArgError};
+use rattle_process_core::env::{Env, EnvError};
+use rattle_process_core::path;
+use rattle_process_core::signal;
+
+use crate::child::Child;
+use crate::fd::{self, Fd};
+use crate::ffi::{self, SigSet, SpawnActions, SpawnAttrs};
+
+/// Where one of the child's standard streams comes from or goes to.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Stdio {
+    /// The parent's own descriptor of the same number.
+    Inherit,
+    /// `/dev/null`.
+    Null,
+    /// A new pipe, whose other end the [`Child`] holds.
+    Pipe,
+    /// A copy of this open descriptor, which the caller keeps open until `spawn`
+    /// returns, and closes itself.
+    Fd(i32),
+}
+
+/// Which process group the child is in.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Group {
+    /// The parent's.
+    Inherit,
+    /// A new group, whose id is the child's (`setpgid(0, 0)`).
+    NewGroup,
+    /// A new session and group, whose ids are the child's (`setsid()`), as Python's
+    /// `start_new_session=True`.
+    NewSession,
+}
+
+/// Why a program didn't start.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum SpawnError {
+    /// An argument can't be a C string, or there is none.
+    Arg(ArgError),
+    /// A variable can't be an environment entry.
+    Env(EnvError),
+    /// The program's name, or a directory of `PATH` before it, holds a zero byte.
+    ProgramHasNul,
+    /// The working directory holds a zero byte.
+    CwdHasNul,
+    /// A descriptor for a standard stream isn't open (`EBADF`), or a pipe couldn't be
+    /// made, or glibc refused to set up the spawn: this error number.
+    Setup(i32),
+    /// `posix_spawn` failed for every file it tried: the error number that Python's
+    /// `subprocess` would report (see `rattle_process_core::path::search_error`). A
+    /// working directory that can't be entered is reported here too.
+    Exec(i32),
+}
+
+/// `O_RDONLY` and `O_WRONLY`.
+const O_RDONLY: c_int = 0;
+const O_WRONLY: c_int = 1;
+
+/// `EBADF`.
+const EBADF: i32 = 9;
+
+/// A program, its arguments, environment and working directory, and where its standard
+/// streams go.
+///
+/// The environment is exactly the one given: nothing is inherited. `PATH` in it, or
+/// `/bin:/usr/bin` without one, is where a program whose name has no `/` is looked for.
+#[derive(Clone, Drop)]
+pub struct Command {
+    program: Vec<u8>,
+    arg0: Option<Vec<u8>>,
+    args: Vec<Vec<u8>>,
+    env: Env,
+    cwd: Option<Vec<u8>>,
+    stdin: Stdio,
+    stdout: Stdio,
+    stderr: Stdio,
+    group: Group,
+}
+
+impl Command {
+    pub fn new(program: &[u8]) -> Command {
+        let mut p: Vec<u8> = Vec::new();
+        p.extend_from_bytes(program);
+        Command {
+            program: p,
+            arg0: None,
+            args: Vec::new(),
+            env: Env::new(),
+            cwd: None,
+            stdin: Stdio::Inherit,
+            stdout: Stdio::Inherit,
+            stderr: Stdio::Inherit,
+            group: Group::Inherit,
+        }
+    }
+
+    /// `argv[0]`, if it isn't the program's name.
+    pub fn arg0(&mut self, name: &[u8]) -> &mut Command {
+        let mut a: Vec<u8> = Vec::new();
+        a.extend_from_bytes(name);
+        self.arg0 = Some(a);
+        self
+    }
+
+    pub fn arg(&mut self, arg: &[u8]) -> &mut Command {
+        let mut a: Vec<u8> = Vec::new();
+        a.extend_from_bytes(arg);
+        self.args.push(a);
+        self
+    }
+
+    /// Sets a variable. Setting it again replaces the value and keeps its place.
+    pub fn env(&mut self, name: &[u8], value: &[u8]) -> &mut Command {
+        self.env.set(name, value);
+        self
+    }
+
+    /// Replaces the whole environment.
+    pub fn envs(&mut self, env: Env) -> &mut Command {
+        self.env = env;
+        self
+    }
+
+    pub fn cwd(&mut self, dir: &[u8]) -> &mut Command {
+        let mut d: Vec<u8> = Vec::new();
+        d.extend_from_bytes(dir);
+        self.cwd = Some(d);
+        self
+    }
+
+    pub fn stdin(&mut self, how: Stdio) -> &mut Command {
+        self.stdin = how;
+        self
+    }
+
+    pub fn stdout(&mut self, how: Stdio) -> &mut Command {
+        self.stdout = how;
+        self
+    }
+
+    pub fn stderr(&mut self, how: Stdio) -> &mut Command {
+        self.stderr = how;
+        self
+    }
+
+    pub fn group(&mut self, how: Group) -> &mut Command {
+        self.group = how;
+        self
+    }
+
+    /// `argv`: `arg0` or the program's name, then the arguments.
+    pub fn argv(&self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        match &self.arg0 {
+            Some(a) => out.push(a.clone()),
+            None => out.push(self.program.clone()),
+        }
+        for a in self.args.iter() {
+            out.push(a.clone());
+        }
+        out
+    }
+
+    /// The files `spawn` tries, in order.
+    pub fn candidates(&self) -> Vec<Vec<u8>> {
+        path::candidates(self.program.as_slice(), self.env.get(b"PATH"))
+    }
+
+    /// Starts the program. Standard streams set to [`Stdio::Pipe`] come back as the
+    /// [`Child`]'s pipes. Every other descriptor of this process is closed in the child
+    /// (`closefrom(3)`), every signal is set back to its default and none is blocked.
+    #[partial]
+    #[unconfined]
+    pub fn spawn(&self) -> Result<Child, SpawnError> {
+        // Everything that can be checked without the system is checked first.
+        let argv = match cstr::c_strings(self.argv().as_slice()) {
+            Ok(a) => a,
+            Err(e) => return Err(SpawnError::Arg(e)),
+        };
+        let envp = match self.env.entries() {
+            Ok(e) => e,
+            Err(e) => return Err(SpawnError::Env(e)),
+        };
+        let cwd = match &self.cwd {
+            None => None,
+            Some(dir) => match cstr::c_string(dir.as_slice()) {
+                Some(c) => Some(c),
+                None => return Err(SpawnError::CwdHasNul),
+            },
+        };
+        let mut files: Vec<Vec<u8>> = Vec::new();
+        for candidate in self.candidates().iter() {
+            match cstr::c_string(candidate.as_slice()) {
+                Some(c) => files.push(c),
+                None => return Err(SpawnError::ProgramHasNul),
+            }
+        }
+
+        // The child's ends of its streams, all numbered 3 or more and close-on-exec,
+        // and the parent's ends of the pipes.
+        let mut child_ends: Vec<Fd> = Vec::new();
+        let mut sources: [i32; 3] = [-1, -1, -1];
+        let mut parent_ends: [Option<Fd>; 3] = [None, None, None];
+        let streams: [Stdio; 3] = [self.stdin, self.stdout, self.stderr];
+        for k in 0..3usize {
+            let how = match streams.get(k) {
+                Some(h) => *h,
+                None => Stdio::Inherit,
+            };
+            match how {
+                Stdio::Inherit => {}
+                Stdio::Null => {
+                    if let Some(s) = sources.get_mut(k) {
+                        *s = -2;
+                    }
+                }
+                Stdio::Pipe => {
+                    let (read_end, write_end) = match fd::pipe() {
+                        Ok(p) => p,
+                        Err(e) => return Err(SpawnError::Setup(e)),
+                    };
+                    let (theirs, ours) = if k == 0 { (read_end, write_end) } else { (write_end, read_end) };
+                    let theirs = if theirs.number() < 3 {
+                        match Fd::copy_above_stdio(theirs.number()) {
+                            Ok(copy) => copy,
+                            Err(e) => return Err(SpawnError::Setup(e)),
+                        }
+                    } else {
+                        theirs
+                    };
+                    if let Some(s) = sources.get_mut(k) {
+                        *s = theirs.raw();
+                    }
+                    child_ends.push(theirs);
+                    if let Some(slot) = parent_ends.get_mut(k) {
+                        *slot = Some(ours);
+                    }
+                }
+                Stdio::Fd(n) => {
+                    let number = match u32::try_from(n) {
+                        Ok(v) => v,
+                        Err(_) => return Err(SpawnError::Setup(EBADF)),
+                    };
+                    let copy = match Fd::copy_above_stdio(number) {
+                        Ok(c) => c,
+                        Err(e) => return Err(SpawnError::Setup(e)),
+                    };
+                    if let Some(s) = sources.get_mut(k) {
+                        *s = copy.raw();
+                    }
+                    child_ends.push(copy);
+                }
+            }
+        }
+
+        let mut actions = SpawnActions::zeroed();
+        let ready = ffi::posix_spawn_file_actions_init(&mut actions);
+        if ready != 0 {
+            return Err(SpawnError::Setup(ready));
+        }
+        let mut attrs = SpawnAttrs::zeroed();
+        let ready = ffi::posix_spawnattr_init(&mut attrs);
+        if ready != 0 {
+            ffi::posix_spawn_file_actions_destroy(&mut actions);
+            return Err(SpawnError::Setup(ready));
+        }
+        let started = self.spawn_with(&mut actions, &mut attrs, &sources, &cwd, &files, &argv, &envp);
+        ffi::posix_spawnattr_destroy(&mut attrs);
+        ffi::posix_spawn_file_actions_destroy(&mut actions);
+        // The child has its copies now; the parent's go.
+        drop(child_ends);
+        let pid = match started {
+            Ok(pid) => pid,
+            Err(e) => return Err(e),
+        };
+        let group = match self.group {
+            Group::Inherit => None,
+            Group::NewGroup => Some(pid),
+            Group::NewSession => Some(pid),
+        };
+        let [stdin, stdout, stderr] = parent_ends;
+        Ok(Child::started(pid, group, stdin, stdout, stderr))
+    }
+
+    #[partial]
+    #[unconfined]
+    fn spawn_with(
+        &self,
+        actions: &mut SpawnActions,
+        attrs: &mut SpawnAttrs,
+        sources: &[i32; 3],
+        cwd: &Option<Vec<u8>>,
+        files: &Vec<Vec<u8>>,
+        argv: &Vec<Vec<u8>>,
+        envp: &Vec<Vec<u8>>,
+    ) -> Result<c_int, SpawnError> {
+        let null_device: &[u8] = b"/dev/null\0";
+        for k in 0..3usize {
+            let target = match i32::try_from(k) {
+                Ok(t) => t,
+                Err(_) => 0,
+            };
+            let source = match sources.get(k) {
+                Some(s) => *s,
+                None => -1,
+            };
+            let done = if source == -2 {
+                let flags = if k == 0 { O_RDONLY } else { O_WRONLY };
+                unsafe { ffi::posix_spawn_file_actions_addopen(actions, target, null_device.as_ptr(), flags, 0) }
+            } else if source >= 0 {
+                ffi::posix_spawn_file_actions_adddup2(actions, source, target)
+            } else {
+                0
+            };
+            if done != 0 {
+                return Err(SpawnError::Setup(done));
+            }
+        }
+        if let Some(dir) = cwd {
+            let done = unsafe { ffi::posix_spawn_file_actions_addchdir_np(actions, dir.as_ptr()) };
+            if done != 0 {
+                return Err(SpawnError::Setup(done));
+            }
+        }
+        let done = ffi::posix_spawn_file_actions_addclosefrom_np(actions, 3);
+        if done != 0 {
+            return Err(SpawnError::Setup(done));
+        }
+
+        let mut flags: i16 = ffi::SETSIGDEF | ffi::SETSIGMASK;
+        match self.group {
+            Group::Inherit => {}
+            Group::NewGroup => {
+                flags = flags | ffi::SETPGROUP;
+                let done = ffi::posix_spawnattr_setpgroup(attrs, 0);
+                if done != 0 {
+                    return Err(SpawnError::Setup(done));
+                }
+            }
+            Group::NewSession => flags = flags | ffi::SETSID,
+        }
+        let defaults = SigSet { words: signal::full_set() };
+        let mask = SigSet { words: signal::empty_set() };
+        let done = ffi::posix_spawnattr_setsigdefault(attrs, &defaults);
+        if done != 0 {
+            return Err(SpawnError::Setup(done));
+        }
+        let done = ffi::posix_spawnattr_setsigmask(attrs, &mask);
+        if done != 0 {
+            return Err(SpawnError::Setup(done));
+        }
+        let done = ffi::posix_spawnattr_setflags(attrs, flags);
+        if done != 0 {
+            return Err(SpawnError::Setup(done));
+        }
+
+        let null: *const u8 = core::ptr::null();
+        let mut argv_pointers: Vec<*const u8> = Vec::new();
+        for a in argv.iter() {
+            argv_pointers.push(a.as_ptr());
+        }
+        argv_pointers.push(null);
+        let mut envp_pointers: Vec<*const u8> = Vec::new();
+        for e in envp.iter() {
+            envp_pointers.push(e.as_ptr());
+        }
+        envp_pointers.push(null);
+
+        let mut first_loud: i32 = 0;
+        let mut last: i32 = 2;
+        for file in files.iter() {
+            let mut pid: c_int = 0;
+            let answer = unsafe {
+                ffi::posix_spawn(&mut pid, file.as_ptr(), actions, attrs, argv_pointers.as_ptr(), envp_pointers.as_ptr())
+            };
+            if answer == 0 {
+                return Ok(pid);
+            }
+            last = answer;
+            if first_loud == 0 && !path::quiet_miss(answer) {
+                first_loud = answer;
+            }
+        }
+        Err(SpawnError::Exec(path::search_error(first_loud, last)))
+    }
+}

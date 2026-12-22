@@ -1,0 +1,140 @@
+//! The foreign functions: glibc's `posix_spawn` family, `waitpid` and `kill`, for
+//! x86-64 Linux with glibc 2.34 or later (`posix_spawn_file_actions_addclosefrom_np`).
+//!
+//! Each contract here is an axiom that no proof checks:
+//!
+//! - A `safe` function is safe at any arguments. That holds for these: each takes
+//!   integers and references to buffers of the size glibc's headers give, and touches
+//!   nothing else.
+//! - The `unsafe` ones take C strings or arrays of them as raw pointers. They are
+//!   called only from `command.rt`, with pointers into buffers that `rattle_process_core`
+//!   made, each ending in its only zero, and arrays that end in a null pointer, all alive
+//!   for the whole call. Their `requires` can't say so, since a raw pointer has no model
+//!   here, so it is `⊤`. That link is checked by reading and by the tests, not proved.
+
+use std::ffi::c_int;
+
+/// `posix_spawn_file_actions_t`: 80 bytes on x86-64 glibc, aligned to 8.
+#[repr(C)]
+#[derive(Drop)]
+pub struct SpawnActions {
+    words: [u64; 10],
+}
+
+/// `posix_spawnattr_t`: 336 bytes on x86-64 glibc, aligned to 8.
+#[repr(C)]
+#[derive(Drop)]
+pub struct SpawnAttrs {
+    words: [u64; 42],
+}
+
+/// glibc's `sigset_t`: 1024 bits.
+#[repr(C)]
+#[derive(Drop)]
+pub struct SigSet {
+    pub words: [u64; 16],
+}
+
+impl SpawnActions {
+    pub fn zeroed() -> SpawnActions {
+        SpawnActions { words: [0; 10] }
+    }
+}
+
+impl SpawnAttrs {
+    pub fn zeroed() -> SpawnAttrs {
+        SpawnAttrs { words: [0; 42] }
+    }
+}
+
+/// `POSIX_SPAWN_SETPGROUP`, `POSIX_SPAWN_SETSIGDEF`, `POSIX_SPAWN_SETSIGMASK` and
+/// `POSIX_SPAWN_SETSID` (glibc 2.26).
+pub const SETPGROUP: i16 = 0x02;
+pub const SETSIGDEF: i16 = 0x04;
+pub const SETSIGMASK: i16 = 0x08;
+pub const SETSID: i16 = 0x80;
+
+/// `waitpid`'s `WNOHANG`.
+pub const WNOHANG: c_int = 1;
+
+unsafe extern "C" {
+    #[partial]
+    #[unconfined]
+    pub safe fn posix_spawn_file_actions_init(actions: &mut SpawnActions) -> c_int;
+
+    #[partial]
+    #[unconfined]
+    pub safe fn posix_spawn_file_actions_destroy(actions: &mut SpawnActions) -> c_int;
+
+    #[partial]
+    #[unconfined]
+    pub safe fn posix_spawn_file_actions_adddup2(actions: &mut SpawnActions, from: c_int, to: c_int) -> c_int;
+
+    #[partial]
+    #[unconfined]
+    pub safe fn posix_spawn_file_actions_addclosefrom_np(actions: &mut SpawnActions, from: c_int) -> c_int;
+
+    /// glibc copies the path, so it need only live through the call.
+    #[partial]
+    #[unconfined]
+    pub fn posix_spawn_file_actions_addchdir_np(actions: &mut SpawnActions, path: *const u8) -> c_int
+        requires { ⊤ };
+
+    /// glibc copies the path, so it need only live through the call.
+    #[partial]
+    #[unconfined]
+    pub fn posix_spawn_file_actions_addopen(
+        actions: &mut SpawnActions,
+        descriptor: c_int,
+        path: *const u8,
+        flags: c_int,
+        mode: u32,
+    ) -> c_int
+        requires { ⊤ };
+
+    #[partial]
+    #[unconfined]
+    pub safe fn posix_spawnattr_init(attrs: &mut SpawnAttrs) -> c_int;
+
+    #[partial]
+    #[unconfined]
+    pub safe fn posix_spawnattr_destroy(attrs: &mut SpawnAttrs) -> c_int;
+
+    #[partial]
+    #[unconfined]
+    pub safe fn posix_spawnattr_setflags(attrs: &mut SpawnAttrs, flags: i16) -> c_int;
+
+    #[partial]
+    #[unconfined]
+    pub safe fn posix_spawnattr_setpgroup(attrs: &mut SpawnAttrs, group: c_int) -> c_int;
+
+    #[partial]
+    #[unconfined]
+    pub safe fn posix_spawnattr_setsigmask(attrs: &mut SpawnAttrs, set: &SigSet) -> c_int;
+
+    #[partial]
+    #[unconfined]
+    pub safe fn posix_spawnattr_setsigdefault(attrs: &mut SpawnAttrs, set: &SigSet) -> c_int;
+
+    /// Gives 0 and the child's id, or an error number. An `execve` that fails is
+    /// reported here too, and glibc reaps that child itself.
+    #[partial]
+    #[unconfined]
+    pub fn posix_spawn(
+        pid: &mut c_int,
+        path: *const u8,
+        actions: &SpawnActions,
+        attrs: &SpawnAttrs,
+        argv: *const *const u8,
+        envp: *const *const u8,
+    ) -> c_int
+        requires { ⊤ };
+
+    #[partial]
+    #[unconfined]
+    pub safe fn waitpid(pid: c_int, status: &mut c_int, options: c_int) -> c_int;
+
+    #[partial]
+    #[unconfined]
+    pub safe fn kill(pid: c_int, signal: c_int) -> c_int;
+}

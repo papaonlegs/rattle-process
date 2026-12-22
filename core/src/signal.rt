@@ -1,0 +1,59 @@
+//! Signal numbers on x86-64 Linux, and the 1024-bit `sigset_t` that glibc's
+//! `posix_spawnattr_setsigmask` and `posix_spawnattr_setsigdefault` read.
+
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
+pub const SIGKILL: i32 = 9;
+pub const SIGPIPE: i32 = 13;
+pub const SIGALRM: i32 = 14;
+pub const SIGTERM: i32 = 15;
+pub const SIGCHLD: i32 = 17;
+pub const SIGCONT: i32 = 18;
+pub const SIGSTOP: i32 = 19;
+
+/// The highest signal number Linux has on x86-64 (`SIGRTMAX`).
+pub const MAX: i32 = 64;
+
+/// Whether `kill` takes this number: 0 (which only checks) or a signal.
+pub fn is_valid(signal: i32) -> bool
+    ensures { (signal ≡ pos 15) → result ≡ true }
+{
+    signal >= 0 && signal <= MAX
+}
+
+/// The words of a glibc `sigset_t`: 1024 bits, signal `n` at bit `n - 1`.
+pub type SigSet = [u64; 16];
+
+pub fn empty_set() -> SigSet {
+    [0; 16]
+}
+
+/// Every signal from 1 to 64. Given to `setsigdefault`, it resets each handled or
+/// ignored signal to its default in the child (`SIGKILL` and `SIGSTOP` can't change,
+/// and glibc skips them).
+pub fn full_set() -> SigSet {
+    let mut set: SigSet = [0; 16];
+    set[0] = 0xffff_ffff_ffff_ffff;
+    set
+}
+
+/// `set` with `signal` added; any number outside 1 to 64 leaves it as it was.
+pub fn with(set: SigSet, signal: i32) -> SigSet {
+    let mut out = set;
+    if signal >= 1 && signal <= MAX {
+        let bit = (signal - 1) as u32;
+        out[0] = out[0] | (1u64 << bit);
+    }
+    out
+}
+
+/// Whether `signal` is in `set`.
+pub fn has(set: SigSet, signal: i32) -> bool {
+    if signal >= 1 && signal <= MAX {
+        let bit = (signal - 1) as u32;
+        (set[0] >> bit) & 1 == 1
+    } else {
+        false
+    }
+}

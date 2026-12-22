@@ -1,0 +1,89 @@
+//! Where to look for a program, exactly as CPython's `subprocess.Popen` does on POSIX
+//! (`_execute_child` with `os.get_exec_path(env)` and `os.path.join`).
+//!
+//! A program whose name holds a `/` is run as named. Any other is tried in each
+//! directory of the *child's* `PATH`, in order, and `os.defpath` if it has none. An
+//! empty directory, as in `PATH=":/bin"`, means the child's working directory.
+
+/// `os.defpath` on POSIX.
+pub const DEFAULT_PATH: &[u8] = b"/bin:/usr/bin";
+
+/// `ENOENT` and `ENOTDIR`: a candidate that isn't there, so the search goes on quietly.
+pub const ENOENT: i32 = 2;
+pub const ENOTDIR: i32 = 20;
+
+pub fn has_slash(name: &[u8]) -> bool {
+    for &b in name {
+        if b == b'/' {
+            return true;
+        }
+    }
+    false
+}
+
+/// `os.path.join(dir, name)` for a `name` that doesn't start with `/`.
+pub fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_bytes(dir);
+    let ends_with_slash = match dir.last() {
+        Some(&b) => b == b'/',
+        None => true,
+    };
+    if !ends_with_slash {
+        out.push(b'/');
+    }
+    out.extend_from_bytes(name);
+    out
+}
+
+/// `path.split(":")`: every `:` separates, so there is one more piece than there are
+/// colons, and empty pieces stay.
+pub fn split_path(path: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut piece: Vec<u8> = Vec::new();
+    for &b in path {
+        if b == b':' {
+            out.push(piece);
+            piece = Vec::new();
+        } else {
+            piece.push(b);
+        }
+    }
+    out.push(piece);
+    out
+}
+
+/// The files to try, in order, for `program` under the child's `PATH` (`None` if the
+/// child's environment has no `PATH`).
+pub fn candidates(program: &[u8], path: Option<&[u8]>) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    if has_slash(program) {
+        let mut only: Vec<u8> = Vec::new();
+        only.extend_from_bytes(program);
+        out.push(only);
+        return out;
+    }
+    let list = match path {
+        Some(p) => p,
+        None => DEFAULT_PATH,
+    };
+    for dir in split_path(list).iter() {
+        out.push(join(dir.as_slice(), program));
+    }
+    out
+}
+
+/// Whether a failed `execve` lets the search go on without remembering the error.
+pub fn quiet_miss(errno: i32) -> bool
+    ensures { (errno ≡ pos 2) → result ≡ true }
+{
+    errno == ENOENT || errno == ENOTDIR
+}
+
+/// The error a search reports, as `_posixsubprocess` chooses it: the first error that
+/// wasn't a quiet miss, or else the last error. `first_loud` is 0 if there was none.
+pub fn search_error(first_loud: i32, last: i32) -> i32
+    ensures { (first_loud ≡ pos 0) → result ≡ last }
+{
+    if first_loud != 0 { first_loud } else { last }
+}

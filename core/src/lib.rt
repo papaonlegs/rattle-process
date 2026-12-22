@@ -1,0 +1,24 @@
+//! The pure core of `rattle_process`: every decision about starting a program and
+//! reading what it left behind, with no IO.
+//!
+//! - [`cstr`]: C strings, and the argument list as C strings.
+//! - [`env`]: an environment as an ordered map, and its `KEY=VALUE` entries.
+//! - [`path`]: where to look for a program, as Python's `subprocess` looks on POSIX.
+//! - [`status`]: what a `wait` status means.
+//! - [`signal`]: signal numbers and the signal sets that `posix_spawn` takes.
+//! - [`capture`]: keeping the head or the tail of a stream of bytes, bounded.
+//! - [`timing`]: a deadline as a `poll` timeout.
+//!
+//! This crate is `#![total]`: Rattle checks that every function ends, never panics and
+//! does no IO. The shell that starts processes is the crate `rattle_process`.
+
+#![total]
+#![targets("x86_64-linux")]
+
+pub mod capture;
+pub mod cstr;
+pub mod env;
+pub mod path;
+pub mod signal;
+pub mod status;
+pub mod timing;

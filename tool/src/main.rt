@@ -1,0 +1,452 @@
+//! `process_tool`: drives `rattle_process_core` and `rattle_process` from the tests.
+//!
+//!   process_tool diff
+//!       Reads core cases on stdin, one per line, and answers each on one line. Byte
+//!       strings are hex (`-` for empty). Used by tests/test_core_differential.py.
+//!   process_tool run [OPTIONS] -- PROGRAM [ARGS...]
+//!       Starts PROGRAM and reports what happened, one `key value` per line.
+//!       --cwd DIR  --env NAME=VALUE  --session  --group  --stdin null|inherit|pipe
+//!       --stdout pipe|null|inherit  --stderr pipe|null|inherit  --input TEXT
+//!       --timeout-ms N (then SIGTERM to the group)  --grace-ms N (then SIGKILL)
+//!       --head N  --tail N  (how much of stdout / stderr to keep)
+//!       --arg0 NAME
+
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+
+use rattle_process::{Child, Command, Group, Progress, SpawnError, Stdio};
+use rattle_process_core::capture::{self, Buffer, Keep};
+use rattle_process_core::cstr::ArgError;
+use rattle_process_core::env::{self, EnvError};
+use rattle_process_core::{path, signal, status, timing};
+
+const HEX: &[u8] = b"0123456789abcdef";
+
+fn hex(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if bytes.is_empty() {
+        out.push(b'-');
+        return out;
+    }
+    for &b in bytes {
+        out.push(*HEX.get(usize::from(b >> 4)).unwrap_or(&b'0'));
+        out.push(*HEX.get(usize::from(b & 15)).unwrap_or(&b'0'));
+    }
+    out
+}
+
+fn nibble(c: u8) -> u8 {
+    if c >= b'0' && c <= b'9' {
+        c.wrapping_sub(b'0')
+    } else if c >= b'a' && c <= b'f' {
+        c.wrapping_sub(b'a').wrapping_add(10)
+    } else {
+        0
+    }
+}
+
+fn unhex(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if text == b"-" {
+        return out;
+    }
+    let mut high: Option<u8> = None;
+    for &c in text {
+        match high {
+            None => high = Some(nibble(c)),
+            Some(h) => {
+                out.push(h.wrapping_mul(16).wrapping_add(nibble(c)));
+                high = None;
+            }
+        }
+    }
+    out
+}
+
+fn int(text: &[u8]) -> i64 {
+    let mut n: i64 = 0;
+    let mut negative = false;
+    for &c in text {
+        if c == b'-' {
+            negative = true;
+        } else if c >= b'0' && c <= b'9' {
+            n = n.wrapping_mul(10).wrapping_add(i64::from(c.wrapping_sub(b'0')));
+        }
+    }
+    if negative { n.wrapping_neg() } else { n }
+}
+
+fn dec(n: i64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if n < 0 {
+        out.push(b'-');
+    }
+    let mut m = n.unsigned_abs();
+    let mut digits: Vec<u8> = Vec::new();
+    loop {
+        digits.push(b'0'.wrapping_add((m % 10) as u8));
+        m = m / 10;
+        if m == 0 {
+            break;
+        }
+    }
+    while let Some(d) = digits.pop() {
+        out.push(d);
+    }
+    out
+}
+
+fn split(text: &[u8], sep: u8) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut piece: Vec<u8> = Vec::new();
+    for &b in text {
+        if b == sep {
+            out.push(piece);
+            piece = Vec::new();
+        } else {
+            piece.push(b);
+        }
+    }
+    out.push(piece);
+    out
+}
+
+fn field(fields: &Vec<Vec<u8>>, k: usize) -> Vec<u8> {
+    match fields.get(k) {
+        Some(f) => f.clone(),
+        None => Vec::new(),
+    }
+}
+
+fn status_text(s: status::ExitStatus) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    match s {
+        status::ExitStatus::Exited(c) => {
+            out.extend_from_slice(b"E ");
+            out.extend_from_slice(&dec(i64::from(c)));
+        }
+        status::ExitStatus::Signaled { signal, core_dumped } => {
+            out.extend_from_slice(b"S ");
+            out.extend_from_slice(&dec(i64::from(signal)));
+            out.extend_from_slice(if core_dumped { b" 1" } else { b" 0" });
+        }
+        status::ExitStatus::Stopped(sig) => {
+            out.extend_from_slice(b"T ");
+            out.extend_from_slice(&dec(i64::from(sig)));
+        }
+        status::ExitStatus::Continued => out.extend_from_slice(b"C"),
+    }
+    out.push(b' ');
+    out.extend_from_slice(&dec(i64::from(status::returncode(s))));
+    out
+}
+
+fn env_error(e: EnvError) -> &'static [u8] {
+    match e {
+        EnvError::NameHasEquals => b"name=",
+        EnvError::NameHasNul => b"name0",
+        EnvError::ValueHasNul => b"value0",
+    }
+}
+
+/// One core case: the line's first field says which function.
+fn case(line: &[u8]) -> Vec<u8> {
+    let f = split(line, b' ');
+    let kind = field(&f, 0);
+    let mut out: Vec<u8> = Vec::new();
+    if kind == b"cand" {
+        let program = unhex(&field(&f, 1));
+        let p = field(&f, 2);
+        let path_value = unhex(&p);
+        let list = path::candidates(&program, if p == b"none" { None } else { Some(path_value.as_slice()) });
+        let mut first = true;
+        for c in list.iter() {
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            out.extend_from_slice(&hex(c));
+        }
+    } else if kind == b"decode" {
+        let raw = int(&field(&f, 1));
+        out.extend_from_slice(&status_text(status::decode(i32::try_from(raw).unwrap_or(0))));
+    } else if kind == b"search" {
+        // The errors posix_spawn gave for each candidate, in order.
+        let mut first_loud: i32 = 0;
+        let mut last: i32 = 2;
+        for e in split(&field(&f, 1), b',').iter() {
+            let n = i32::try_from(int(e)).unwrap_or(0);
+            last = n;
+            if first_loud == 0 && !path::quiet_miss(n) {
+                first_loud = n;
+            }
+        }
+        out.extend_from_slice(&dec(i64::from(path::search_error(first_loud, last))));
+    } else if kind == b"entry" {
+        match env::entry(&unhex(&field(&f, 1)), &unhex(&field(&f, 2))) {
+            Ok(e) => out.extend_from_slice(&hex(&e)),
+            Err(e) => out.extend_from_slice(env_error(e)),
+        }
+    } else if kind == b"keep" {
+        // keep head|tail|all N CHUNK...
+        let how = field(&f, 1);
+        let n = usize::try_from(int(&field(&f, 2))).unwrap_or(0);
+        let keep = if how == b"head" { Keep::Head(n) } else if how == b"tail" { Keep::Tail(n) } else if how == b"none" { Keep::Nothing } else { Keep::All };
+        let mut b = Buffer::new(keep);
+        let mut k: usize = 3;
+        while k < f.len() {
+            b.push(&unhex(&field(&f, k)));
+            k += 1;
+        }
+        out.extend_from_slice(&hex(b.bytes()));
+        out.push(b' ');
+        out.extend_from_slice(&dec(i64::try_from(b.total()).unwrap_or(-1)));
+    } else if kind == b"pollms" {
+        let mut ns: u64 = 0;
+        for &c in field(&f, 1).iter() {
+            ns = ns.wrapping_mul(10).wrapping_add(u64::from(c.wrapping_sub(b'0')));
+        }
+        out.extend_from_slice(&dec(i64::from(timing::poll_ms(ns))));
+    } else if kind == b"sig" {
+        let mut set = signal::empty_set();
+        for s in split(&field(&f, 1), b',').iter() {
+            set = signal::with(set, i32::try_from(int(s)).unwrap_or(0));
+        }
+        out.extend_from_slice(&dec(i64::from_ne_bytes(set[0].to_ne_bytes())));
+    } else {
+        out.extend_from_slice(b"?");
+    }
+    out
+}
+
+#[unconfined]
+fn diff() -> u8 {
+    let mut input: Vec<u8> = Vec::new();
+    if std::io::stdin().read_to_end(&mut input).is_err() {
+        return 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for line in split(&input, b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        out.extend_from_slice(&case(&line));
+        out.push(b'\n');
+    }
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(&out);
+    let _ = stdout.flush();
+    0
+}
+
+fn stdio_of(word: &[u8]) -> Stdio {
+    if word == b"null" {
+        Stdio::Null
+    } else if word == b"pipe" {
+        Stdio::Pipe
+    } else {
+        Stdio::Inherit
+    }
+}
+
+fn line(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
+    out.extend_from_slice(key);
+    out.push(b' ');
+    out.extend_from_slice(value);
+    out.push(b'\n');
+}
+
+fn spawn_error(e: SpawnError) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    match e {
+        SpawnError::Arg(ArgError::Empty) => out.extend_from_slice(b"arg empty"),
+        SpawnError::Arg(ArgError::HasNul(i)) => {
+            out.extend_from_slice(b"arg nul ");
+            out.extend_from_slice(&dec(i64::try_from(i).unwrap_or(-1)));
+        }
+        SpawnError::Env(e) => {
+            out.extend_from_slice(b"env ");
+            out.extend_from_slice(env_error(e));
+        }
+        SpawnError::ProgramHasNul => out.extend_from_slice(b"program nul"),
+        SpawnError::CwdHasNul => out.extend_from_slice(b"cwd nul"),
+        SpawnError::Setup(n) => {
+            out.extend_from_slice(b"setup ");
+            out.extend_from_slice(&dec(i64::from(n)));
+        }
+        SpawnError::Exec(n) => {
+            out.extend_from_slice(b"exec ");
+            out.extend_from_slice(&dec(i64::from(n)));
+        }
+    }
+    out
+}
+
+#[partial]
+#[unconfined]
+fn deadline_after(ms: i64) -> Option<Instant> {
+    if ms < 0 {
+        return None;
+    }
+    match Instant::try_now() {
+        Ok(now) => now.checked_add(Duration::from_millis(u64::try_from(ms).unwrap_or(0))),
+        Err(_) => None,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn run(args: &Vec<Vec<u8>>) -> u8 {
+    let mut k: usize = 2;
+    let mut cwd: Option<Vec<u8>> = None;
+    let mut envs: Vec<Vec<u8>> = Vec::new();
+    let mut group = Group::Inherit;
+    let mut stdin = Stdio::Inherit;
+    let mut stdout = Stdio::Pipe;
+    let mut stderr = Stdio::Pipe;
+    let mut input: Option<Vec<u8>> = None;
+    let mut timeout_ms: i64 = -1;
+    let mut grace_ms: i64 = 10_000;
+    let mut keep_out = Keep::All;
+    let mut keep_err = Keep::All;
+    let mut arg0: Option<Vec<u8>> = None;
+    while k < args.len() {
+        let a = field(args, k);
+        let v = field(args, k + 1);
+        if a == b"--" {
+            k += 1;
+            break;
+        } else if a == b"--session" {
+            group = Group::NewSession;
+            k += 1;
+        } else if a == b"--group" {
+            group = Group::NewGroup;
+            k += 1;
+        } else {
+            if a == b"--cwd" {
+                cwd = Some(v);
+            } else if a == b"--env" {
+                envs.push(v);
+            } else if a == b"--stdin" {
+                stdin = stdio_of(&v);
+            } else if a == b"--stdout" {
+                stdout = stdio_of(&v);
+            } else if a == b"--stderr" {
+                stderr = stdio_of(&v);
+            } else if a == b"--input" {
+                input = Some(v);
+                stdin = Stdio::Pipe;
+            } else if a == b"--timeout-ms" {
+                timeout_ms = int(&v);
+            } else if a == b"--grace-ms" {
+                grace_ms = int(&v);
+            } else if a == b"--head" {
+                keep_out = Keep::Head(usize::try_from(int(&v)).unwrap_or(0));
+            } else if a == b"--tail" {
+                keep_err = Keep::Tail(usize::try_from(int(&v)).unwrap_or(0));
+            } else if a == b"--arg0" {
+                arg0 = Some(v);
+            }
+            k += 2;
+        }
+    }
+    let program = field(args, k);
+    let mut command = Command::new(&program);
+    if let Some(a) = &arg0 {
+        command.arg0(a);
+    }
+    let mut j = k + 1;
+    while j < args.len() {
+        command.arg(&field(args, j));
+        j += 1;
+    }
+    for e in envs.iter() {
+        let mut name: Vec<u8> = Vec::new();
+        let mut value: Vec<u8> = Vec::new();
+        let mut seen = false;
+        for &b in e.iter() {
+            if !seen && b == b'=' {
+                seen = true;
+            } else if seen {
+                value.push(b);
+            } else {
+                name.push(b);
+            }
+        }
+        command.env(&name, &value);
+    }
+    if let Some(d) = &cwd {
+        command.cwd(d);
+    }
+    command.stdin(stdin).stdout(stdout).stderr(stderr).group(group);
+
+    let mut out: Vec<u8> = Vec::new();
+    let started = Instant::try_now().ok();
+    let mut child: Child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            line(&mut out, b"error", &spawn_error(e));
+            let _ = std::io::stdout().write_all(&out);
+            return 0;
+        }
+    };
+    line(&mut out, b"pid", &dec(i64::from(child.id())));
+    if let Some(mut pipe_in) = child.take_stdin() {
+        if let Some(text) = &input {
+            let _ = pipe_in.write_all(text);
+        }
+        drop(pipe_in);
+    }
+    let mut so = Buffer::new(keep_out);
+    let mut se = Buffer::new(keep_err);
+    let mut timed_out = false;
+    let mut progress = child.communicate(&mut so, &mut se, deadline_after(timeout_ms));
+    if let Ok(Progress::TimedOut) = progress {
+        timed_out = true;
+        let sent = child.signal_group(signal::SIGTERM);
+        line(&mut out, b"term", if sent.is_ok() { b"ok" } else { b"failed" });
+        progress = child.communicate(&mut so, &mut se, deadline_after(grace_ms));
+        if let Ok(Progress::TimedOut) = progress {
+            let sent = child.signal_group(signal::SIGKILL);
+            line(&mut out, b"kill", if sent.is_ok() { b"ok" } else { b"failed" });
+            progress = child.communicate(&mut so, &mut se, None);
+        }
+    }
+    match progress {
+        Ok(Progress::Exited(s)) => line(&mut out, b"status", &status_text(s)),
+        Ok(Progress::TimedOut) => line(&mut out, b"status", b"timeout"),
+        Err(_) => line(&mut out, b"status", b"error"),
+    }
+    line(&mut out, b"timedout", if timed_out { b"1" } else { b"0" });
+    line(&mut out, b"stdout", &hex(so.bytes()));
+    line(&mut out, b"stdout_total", &dec(i64::try_from(so.total()).unwrap_or(-1)));
+    line(&mut out, b"stderr", &hex(se.bytes()));
+    line(&mut out, b"stderr_total", &dec(i64::try_from(se.total()).unwrap_or(-1)));
+    // After the wait, signalling the group says whether any member is left.
+    let left = child.signal_group(0);
+    line(&mut out, b"group_left", if left.is_ok() { b"1" } else { b"0" });
+    if let Some(t0) = started {
+        line(&mut out, b"ms", &dec(i64::try_from(t0.elapsed().as_millis()).unwrap_or(-1)));
+    }
+    let _ = std::io::stdout().write_all(&out);
+    0
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let mut raw = std::env::args();
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    while let Some(b) = raw.next_bytes() {
+        args.push(b.to_vec());
+    }
+    let mode = field(&args, 1);
+    if mode == b"diff" {
+        diff()
+    } else if mode == b"run" {
+        run(&args)
+    } else {
+        let _ = std::io::stderr().write_all(b"usage: process_tool diff | run [OPTIONS] -- PROGRAM [ARGS...]\n");
+        2
+    }
+}

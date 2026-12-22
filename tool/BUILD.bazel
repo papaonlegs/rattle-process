@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Drives the core and the shell from tests/: `diff` answers core cases on stdin, and
+# `run` starts a real program.
+rattle_binary(
+    name = "process_tool",
+    cc_deps = [],
+    proved = False,
+    deps = [
+        "//:rattle_process",
+        "//core:rattle_process_core",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The shell: posix_spawn, pipes, waiting and signals, through glibc (`cc_deps = []`).
+# Its functions are #[partial] #[unconfined]; see README.md for what is proved.
+rattle_library(
+    name = "rattle_process",
+    cc_deps = [],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//core:rattle_process_core",
+        "@rattle//library/std",
+    ],
+)

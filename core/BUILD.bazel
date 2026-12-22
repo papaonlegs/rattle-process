@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The pure core: #![total], no IO. Every function ends, never panics and does no IO.
+rattle_library(
+    name = "rattle_process_core",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)

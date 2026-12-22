@@ -1,0 +1,30 @@
+//! Starting programs from plain Rattle: `posix_spawn` with an argument list, an
+//! environment and a working directory; pipes for standard input, output and error; a
+//! new session or process group; signals to the child or its whole group; and waiting,
+//! with or without a deadline.
+//!
+//! Rattle's std has no `fork`, `execve`, `wait4` or `kill` (they are not in its table of
+//! system calls), so this crate calls glibc's `posix_spawn` family, `waitpid` and `kill`
+//! through `extern "C"`. Everything else goes through std's `os::linux` wrappers:
+//! `pipe2`, `pidfd_open`, `poll`, `read`, `write`, `close` and `fcntl`.
+//!
+//! Every decision (C strings, the environment, where to look for the program, what a
+//! status means, how much output to keep) is made by the proved core,
+//! `rattle_process_core`. This crate's functions are `#[partial] #[unconfined]`. Rattle
+//! checks every index and every piece of arithmetic in them, but not that they end.
+//! The foreign functions' contracts are axioms; see `ffi.rt` and the README.
+
+#![targets("x86_64-linux")]
+
+mod ffi;
+
+pub mod child;
+pub mod command;
+pub mod fd;
+
+pub use child::{Child, Progress, WaitError};
+pub use command::{Command, Group, SpawnError, Stdio};
+pub use fd::Fd;
+pub use rattle_process_core::capture::{Buffer, Keep};
+pub use rattle_process_core::signal;
+pub use rattle_process_core::status::{self, ExitStatus};

@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+use Rattle.rattle_process.crate.needs {𝓁} as needs
+from RattleSpecs.SystemCalls use next_entry, no_entries
+
+-- `poll`'s entries are made with their answers at zero (`child::wait_readable`).
+pub child-wait_readable-poll-answer-requires-clause-buffer_1_form :
+    needs.child-wait_readable-poll-answer-requires-clause-buffer_1_form-goal
+child-wait_readable-poll-answer-requires-clause-buffer_1_form _ = next_entry no_entries
+
+pub child-wait_readable-poll-answer-in-Some-requires-clause-buffer_1_form :
+    needs.child-wait_readable-poll-answer-in-Some-requires-clause-buffer_1_form-goal
+child-wait_readable-poll-answer-in-Some-requires-clause-buffer_1_form _ = next_entry (next_entry no_entries)

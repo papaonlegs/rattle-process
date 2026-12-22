@@ -1,0 +1,371 @@
+//! A started program: its pipes, signals to it or its group, and waiting for it.
+
+use std::ffi::c_int;
+use std::os::linux;
+use std::time::{Duration, Instant};
+
+use rattle_process_core::capture::Buffer;
+use rattle_process_core::signal;
+use rattle_process_core::status::{self, ExitStatus};
+use rattle_process_core::timing;
+
+use crate::fd::{self, Fd};
+use crate::ffi;
+
+/// Why waiting or reading went wrong.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum WaitError {
+    /// `waitpid` failed. glibc's error number isn't read (see the README).
+    Wait,
+    /// `poll` failed with this error number.
+    Poll(i32),
+    /// Reading a pipe failed with this error number.
+    Read(i32),
+    /// The monotonic clock couldn't be read.
+    Clock,
+}
+
+/// Why a signal wasn't sent.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum SignalError {
+    /// The child was already waited for, so its id may belong to another process now.
+    Reaped,
+    /// The child wasn't started in a group of its own.
+    NoGroup,
+    /// Not a signal number (0 to 64).
+    Invalid,
+    /// `kill` failed: the process or group is gone (`ESRCH`), or it may not be signalled
+    /// (`EPERM`). glibc's error number isn't read.
+    Failed,
+}
+
+/// How a wait with a deadline ended.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Progress {
+    Exited(ExitStatus),
+    /// The deadline passed first. Nothing was lost: call again to go on.
+    TimedOut,
+}
+
+/// `POLLIN`, `POLLERR` and `POLLHUP`.
+const POLLIN: u16 = 0x1;
+const POLLERR: u16 = 0x8;
+const POLLHUP: u16 = 0x10;
+
+/// How much one read takes from a pipe.
+const CHUNK: usize = 65536;
+
+pub struct Child {
+    pid: c_int,
+    group: Option<c_int>,
+    status: Option<ExitStatus>,
+    pidfd: Option<Fd>,
+    stdin: Option<Fd>,
+    stdout: Option<Fd>,
+    stderr: Option<Fd>,
+}
+
+impl Drop for Child {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {}
+}
+
+/// The time left before `deadline` as `poll`'s timeout: -1 for no deadline, `None` once
+/// it has passed, and otherwise at least 1.
+#[partial]
+#[unconfined]
+pub fn poll_timeout(deadline: Option<Instant>) -> Result<Option<i32>, WaitError> {
+    let at = match deadline {
+        None => return Ok(Some(-1)),
+        Some(at) => at,
+    };
+    let now = match Instant::try_now() {
+        Ok(now) => now,
+        Err(_) => return Err(WaitError::Clock),
+    };
+    let left = match at.checked_duration_since(now) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let ns = left.as_secs().saturating_mul(1_000_000_000).saturating_add(left.subsec_nanos() as u64);
+    if ns == 0 {
+        return Ok(None);
+    }
+    Ok(Some(timing::poll_ms(ns)))
+}
+
+/// Whether a `poll` entry's answer says it can be read, or is at its end.
+fn is_ready(low: u8, high: u8) -> bool {
+    u16::from_ne_bytes([low, high]) & (POLLIN | POLLERR | POLLHUP) != 0
+}
+
+/// Waits until one of `descriptors` (at most two) can be read, or is at its end, or
+/// `timeout_ms` passes (-1 for never). Gives, for each, whether it is ready.
+///
+/// One or two entries, each made afresh before each call, so that Rattle sees that
+/// their answers start at zero, as `poll`'s contract asks.
+#[partial]
+#[unconfined]
+pub fn wait_readable(descriptors: &[u32], timeout_ms: i32) -> Result<Vec<bool>, WaitError> {
+    let mut ready: Vec<bool> = Vec::new();
+    let timeout = timeout_ms.cast_unsigned();
+    let first = match descriptors.get(0) {
+        Some(d) => d.to_ne_bytes(),
+        None => return Ok(ready),
+    };
+    match descriptors.get(1) {
+        None => loop {
+            let mut table: [u8; 8] = [first[0], first[1], first[2], first[3], 1, 0, 0, 0];
+            let answer = linux::poll(&mut table, 1, timeout);
+            match fd::error_of(answer) {
+                Some(fd::EINTR) => continue,
+                Some(e) => return Err(WaitError::Poll(e)),
+                None => {
+                    ready.push(is_ready(table[6], table[7]));
+                    return Ok(ready);
+                }
+            }
+        },
+        Some(d) => {
+            let second = d.to_ne_bytes();
+            loop {
+                let mut table: [u8; 16] = [
+                    first[0], first[1], first[2], first[3], 1, 0, 0, 0,
+                    second[0], second[1], second[2], second[3], 1, 0, 0, 0,
+                ];
+                let answer = linux::poll(&mut table, 2, timeout);
+                match fd::error_of(answer) {
+                    Some(fd::EINTR) => continue,
+                    Some(e) => return Err(WaitError::Poll(e)),
+                    None => {
+                        ready.push(is_ready(table[6], table[7]));
+                        ready.push(is_ready(table[14], table[15]));
+                        return Ok(ready);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Child {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn started(
+        pid: c_int,
+        group: Option<c_int>,
+        stdin: Option<Fd>,
+        stdout: Option<Fd>,
+        stderr: Option<Fd>,
+    ) -> Child {
+        let pidfd = match u32::try_from(pid) {
+            Ok(p) => {
+                let answer = linux::pidfd_open(p, 0);
+                match fd::error_of(answer) {
+                    Some(_) => None,
+                    None => match u32::try_from(answer) {
+                        Ok(n) => Some(Fd::own(n)),
+                        Err(_) => None,
+                    },
+                }
+            }
+            Err(_) => None,
+        };
+        Child { pid, group, status: None, pidfd, stdin, stdout, stderr }
+    }
+
+    /// The child's process id.
+    pub fn id(&self) -> i32 {
+        self.pid
+    }
+
+    /// The id of the child's own process group, if it was started in one.
+    pub fn group(&self) -> Option<i32> {
+        self.group
+    }
+
+    /// How it ended, once it was waited for.
+    pub fn status(&self) -> Option<ExitStatus> {
+        self.status
+    }
+
+    /// The write end of its standard input, if that is a pipe. Drop it to close it.
+    pub fn take_stdin(&mut self) -> Option<Fd> {
+        self.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<Fd> {
+        self.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<Fd> {
+        self.stderr.take()
+    }
+
+    /// Sends `signal` to the child alone. Refused once it was waited for, since its id
+    /// may then be another process's.
+    #[partial]
+    #[unconfined]
+    pub fn signal(&self, number: i32) -> Result<(), SignalError> {
+        if !signal::is_valid(number) {
+            return Err(SignalError::Invalid);
+        }
+        if self.status.is_some() {
+            return Err(SignalError::Reaped);
+        }
+        if ffi::kill(self.pid, number) == 0 { Ok(()) } else { Err(SignalError::Failed) }
+    }
+
+    /// Sends `signal` to every process in the child's group (`kill(-group, signal)`).
+    ///
+    /// This stays safe after the child was waited for: Linux doesn't give a new process
+    /// an id that a live group still uses, so the group is the child's as long as any
+    /// member is alive, and `Failed` once none is.
+    #[partial]
+    #[unconfined]
+    pub fn signal_group(&self, number: i32) -> Result<(), SignalError> {
+        if !signal::is_valid(number) {
+            return Err(SignalError::Invalid);
+        }
+        let group = match self.group {
+            Some(g) => g,
+            None => return Err(SignalError::NoGroup),
+        };
+        if group <= 0 {
+            return Err(SignalError::NoGroup);
+        }
+        if ffi::kill(0i32.saturating_sub(group), number) == 0 { Ok(()) } else { Err(SignalError::Failed) }
+    }
+
+    /// Its status if it has ended, without waiting.
+    #[partial]
+    #[unconfined]
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, WaitError> {
+        if let Some(s) = self.status {
+            return Ok(Some(s));
+        }
+        let mut raw: c_int = 0;
+        let answer = ffi::waitpid(self.pid, &mut raw, ffi::WNOHANG);
+        if answer == 0 {
+            return Ok(None);
+        }
+        if answer != self.pid {
+            return Err(WaitError::Wait);
+        }
+        let s = status::decode(raw);
+        self.status = Some(s);
+        // Its id is free now; the descriptor that watched it has nothing left to say.
+        self.pidfd = None;
+        Ok(Some(s))
+    }
+
+    /// Waits until it ends or `deadline` passes (`None`: no deadline).
+    #[partial]
+    #[unconfined]
+    pub fn wait_until(&mut self, deadline: Option<Instant>) -> Result<Progress, WaitError> {
+        loop {
+            if let Some(s) = self.try_wait()? {
+                return Ok(Progress::Exited(s));
+            }
+            let ms = match poll_timeout(deadline)? {
+                Some(ms) => ms,
+                None => return Ok(Progress::TimedOut),
+            };
+            match &self.pidfd {
+                Some(watch) => {
+                    // A pidfd can be read once the process has ended.
+                    let _ = wait_readable(&[watch.number()], ms)?;
+                }
+                None => {
+                    // An old kernel without pidfd_open: look again in 10 ms.
+                    let pause = if ms >= 0 && ms < 10 { ms } else { 10 };
+                    std::thread::sleep(Duration::from_millis(u64::try_from(pause).unwrap_or(10)));
+                }
+            }
+        }
+    }
+
+    /// Waits until it ends.
+    #[partial]
+    #[unconfined]
+    pub fn wait(&mut self) -> Result<ExitStatus, WaitError> {
+        loop {
+            match self.wait_until(None)? {
+                Progress::Exited(s) => return Ok(s),
+                Progress::TimedOut => {}
+            }
+        }
+    }
+
+    /// Reads its standard output and error (those that are pipes) into `out` and `err`
+    /// until both reach their end, then waits for it to end; all before `deadline`.
+    ///
+    /// This is `Popen.communicate(timeout=...)`: on `TimedOut` what was read so far
+    /// stays in the buffers and the pipes stay open, so a later call goes on where this
+    /// one stopped. Standard input isn't written; take it and drop it first if it is a
+    /// pipe the child waits on.
+    #[partial]
+    #[unconfined]
+    pub fn communicate(&mut self, out: &mut Buffer, err: &mut Buffer, deadline: Option<Instant>) -> Result<Progress, WaitError> {
+        let mut chunk: Vec<u8> = Vec::new();
+        chunk.resize(CHUNK, 0);
+        loop {
+            let mut open: Vec<u32> = Vec::new();
+            let mut which: Vec<u8> = Vec::new();
+            if let Some(f) = &self.stdout {
+                open.push(f.number());
+                which.push(1);
+            }
+            if let Some(f) = &self.stderr {
+                open.push(f.number());
+                which.push(2);
+            }
+            if open.len() == 0 {
+                break;
+            }
+            let ms = match poll_timeout(deadline)? {
+                Some(ms) => ms,
+                None => return Ok(Progress::TimedOut),
+            };
+            let ready = wait_readable(open.as_slice(), ms)?;
+            for k in 0..ready.len() {
+                let is_ready = match ready.get(k) {
+                    Some(r) => *r,
+                    None => false,
+                };
+                if !is_ready {
+                    continue;
+                }
+                let stream = match which.get(k) {
+                    Some(w) => *w,
+                    None => 0,
+                };
+                let pipe = if stream == 1 { &self.stdout } else { &self.stderr };
+                let got = match pipe {
+                    Some(f) => f.read(chunk.as_mut_slice()),
+                    None => Ok(0),
+                };
+                let n = match got {
+                    Ok(n) => n,
+                    Err(e) => return Err(WaitError::Read(e)),
+                };
+                if n == 0 {
+                    if stream == 1 {
+                        self.stdout = None;
+                    } else {
+                        self.stderr = None;
+                    }
+                } else if let Some(piece) = chunk.get(..n) {
+                    if stream == 1 {
+                        out.push(piece);
+                    } else {
+                        err.push(piece);
+                    }
+                }
+            }
+        }
+        self.wait_until(deadline)
+    }
+}

@@ -1,0 +1,129 @@
+//! A file descriptor that this crate owns and closes when it is dropped.
+
+use std::os::linux;
+
+/// `fcntl`'s `F_DUPFD_CLOEXEC`.
+const F_DUPFD_CLOEXEC: u32 = 1030;
+
+/// `O_CLOEXEC`, for `pipe2`.
+const O_CLOEXEC: u32 = 0o2000000;
+
+/// `EINTR`: the call was interrupted, so try it again.
+pub const EINTR: i32 = 4;
+
+/// An error number from a raw answer in -4095 to -1, or `None` for a success.
+pub fn error_of(answer: isize) -> Option<i32> {
+    if answer >= -4095 && answer < 0 {
+        match i32::try_from(answer) {
+            Ok(n) => Some(0i32.saturating_sub(n)),
+            Err(_) => Some(5),
+        }
+    } else {
+        None
+    }
+}
+
+/// An open descriptor, closed on drop.
+pub struct Fd {
+    number: u32,
+}
+
+impl Drop for Fd {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        unsafe { linux::close(self.number) };
+    }
+}
+
+impl Fd {
+    /// Takes a descriptor that nothing else will close.
+    pub fn own(number: u32) -> Fd {
+        Fd { number }
+    }
+
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    pub fn raw(&self) -> i32 {
+        match i32::try_from(self.number) {
+            Ok(n) => n,
+            Err(_) => -1,
+        }
+    }
+
+    /// A close-on-exec copy numbered 3 or more, so that it can't be standard input,
+    /// output or error.
+    #[partial]
+    #[unconfined]
+    pub fn copy_above_stdio(number: u32) -> Result<Fd, i32> {
+        let answer = linux::fcntl_dupfd_cloexec(number, F_DUPFD_CLOEXEC, 3);
+        match error_of(answer) {
+            Some(e) => Err(e),
+            None => match u32::try_from(answer) {
+                Ok(n) => Ok(Fd::own(n)),
+                Err(_) => Err(9),
+            },
+        }
+    }
+
+    /// `read`, retried when interrupted: the count read (0 at end of input), or an
+    /// error number.
+    #[partial]
+    #[unconfined]
+    pub fn read(&self, buffer: &mut [u8]) -> Result<usize, i32> {
+        loop {
+            let answer = linux::read(self.number, buffer);
+            match error_of(answer) {
+                Some(EINTR) => continue,
+                Some(e) => return Err(e),
+                None => {
+                    return match usize::try_from(answer) {
+                        Ok(n) => Ok(n),
+                        Err(_) => Err(5),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Writes all of `bytes`, retrying when interrupted, or gives an error number.
+    #[partial]
+    #[unconfined]
+    pub fn write_all(&self, bytes: &[u8]) -> Result<(), i32> {
+        let mut sent: usize = 0;
+        while sent < bytes.len() {
+            let rest = match bytes.get(sent..) {
+                Some(r) => r,
+                None => return Ok(()),
+            };
+            let answer = linux::write(self.number, rest);
+            match error_of(answer) {
+                Some(EINTR) => continue,
+                Some(e) => return Err(e),
+                None => match usize::try_from(answer) {
+                    Ok(0) => return Err(5),
+                    Ok(n) => sent = sent.saturating_add(n),
+                    Err(_) => return Err(5),
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A pipe: `(read end, write end)`, both close-on-exec.
+#[partial]
+#[unconfined]
+pub fn pipe() -> Result<(Fd, Fd), i32> {
+    let mut ends = [0u8; 8];
+    let answer = linux::pipe2(&mut ends, O_CLOEXEC);
+    if let Some(e) = error_of(answer) {
+        return Err(e);
+    }
+    let read_end = u32::from_ne_bytes([ends[0], ends[1], ends[2], ends[3]]);
+    let write_end = u32::from_ne_bytes([ends[4], ends[5], ends[6], ends[7]]);
+    Ok((Fd::own(read_end), Fd::own(write_end)))
+}

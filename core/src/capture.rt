@@ -1,0 +1,83 @@
+//! Keeping part of a stream of bytes in bounded memory: all of it, its first `n`
+//! bytes, its last `n` bytes, or none. Every byte pushed is counted.
+//!
+//! A program's output can be far larger than anyone wants to hold. To learn what
+//! `out[:n]` or `err[-n:]` would be, keep only that much, and go on reading.
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Keep {
+    All,
+    Head(usize),
+    Tail(usize),
+    Nothing,
+}
+
+#[derive(Clone, Drop)]
+pub struct Buffer {
+    keep: Keep,
+    bytes: Vec<u8>,
+    total: u64,
+}
+
+impl Buffer {
+    pub fn new(keep: Keep) -> Buffer {
+        Buffer { keep, bytes: Vec::new(), total: 0 }
+    }
+
+    pub fn keep(&self) -> Keep {
+        self.keep
+    }
+
+    /// The bytes kept: all, the first `n`, or the last `n` of what was pushed.
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// How many bytes were pushed in all (saturating).
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        let Buffer { keep: _, bytes, total: _ } = self;
+        bytes
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) {
+        self.total = self.total.saturating_add(chunk.len() as u64);
+        match self.keep {
+            Keep::All => self.bytes.extend_from_bytes(chunk),
+            Keep::Nothing => {}
+            Keep::Head(n) => {
+                let room = n.saturating_sub(self.bytes.len());
+                let take = if chunk.len() < room { chunk.len() } else { room };
+                if let Some(part) = chunk.get(..take) {
+                    self.bytes.extend_from_bytes(part);
+                }
+            }
+            Keep::Tail(n) => {
+                self.bytes = tail_of(self.bytes.as_slice(), chunk, n);
+            }
+        }
+    }
+}
+
+/// The last `n` bytes of `old` followed by `chunk`.
+pub fn tail_of(old: &[u8], chunk: &[u8], n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if chunk.len() >= n {
+        let start = chunk.len() - n;
+        if let Some(part) = chunk.get(start..) {
+            out.extend_from_bytes(part);
+        }
+        return out;
+    }
+    // Some of `old` survives: the last `n - chunk.len()` bytes of it.
+    let from_old = n - chunk.len();
+    let start = old.len().saturating_sub(from_old);
+    if let Some(part) = old.get(start..) {
+        out.extend_from_bytes(part);
+    }
+    out.extend_from_bytes(chunk);
+    out
+}

@@ -1,0 +1,45 @@
+//! What a status from `waitpid` means, as glibc's `W*` macros read it, and the
+//! `returncode` Python's `subprocess` makes of it.
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum ExitStatus {
+    /// It called `exit` with this code (`WIFEXITED`, `WEXITSTATUS`).
+    Exited(u8),
+    /// A signal ended it (`WIFSIGNALED`, `WTERMSIG`, `WCOREDUMP`).
+    Signaled { signal: u8, core_dumped: bool },
+    /// A signal stopped it (`WIFSTOPPED`, `WSTOPSIG`). Only `WUNTRACED` reports this.
+    Stopped(u8),
+    /// `SIGCONT` resumed it (`WIFCONTINUED`). Only `WCONTINUED` reports this.
+    Continued,
+}
+
+/// glibc's reading of a status: exited, then signaled, then stopped, then continued.
+pub fn decode(raw: i32) -> ExitStatus {
+    let low = raw & 0x7f;
+    let code = ((raw >> 8) & 0xff) as u8;
+    if low == 0 {
+        ExitStatus::Exited(code)
+    } else if low != 0x7f {
+        ExitStatus::Signaled { signal: low as u8, core_dumped: raw & 0x80 != 0 }
+    } else if raw & 0xff == 0x7f {
+        ExitStatus::Stopped(code)
+    } else {
+        ExitStatus::Continued
+    }
+}
+
+/// Whether it exited with code 0.
+pub fn success(status: ExitStatus) -> bool {
+    status == ExitStatus::Exited(0)
+}
+
+/// `Popen.returncode`: the exit code, or minus the signal that ended or stopped it.
+/// `Continued` has none in Python; it gives 0 here.
+pub fn returncode(status: ExitStatus) -> i32 {
+    match status {
+        ExitStatus::Exited(code) => code as i32,
+        ExitStatus::Signaled { signal, core_dumped: _ } => 0 - (signal as i32),
+        ExitStatus::Stopped(signal) => 0 - (signal as i32),
+        ExitStatus::Continued => 0,
+    }
+}

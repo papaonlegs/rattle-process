@@ -1,0 +1,14 @@
+//! A deadline as `poll`'s timeout.
+
+/// The largest timeout `poll` takes, in milliseconds.
+pub const MAX_POLL_MS: i32 = 2147483647;
+
+/// The milliseconds to wait for `left_ns` nanoseconds: rounded up, so that a wait never
+/// ends before the deadline, and at most [`MAX_POLL_MS`].
+pub fn poll_ms(left_ns: u64) -> i32
+    ensures { pos 0 ≤ℤ result }
+{
+    let ms = left_ns / 1_000_000;
+    let rounded = if left_ns % 1_000_000 != 0 { ms.saturating_add(1) } else { ms };
+    if rounded > 2147483647 { MAX_POLL_MS } else { rounded as i32 }
+}

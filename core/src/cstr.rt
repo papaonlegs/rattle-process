@@ -1,0 +1,48 @@
+//! C strings: bytes with no zero among them, written with one zero at the end.
+
+/// Whether `bytes` holds a zero byte, which a C string can't.
+pub fn has_nul(bytes: &[u8]) -> bool {
+    for &b in bytes {
+        if b == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// `bytes` and a terminating zero, or `None` if `bytes` holds a zero already.
+pub fn c_string(bytes: &[u8]) -> Option<Vec<u8>> {
+    if has_nul(bytes) {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_bytes(bytes);
+    out.push(0);
+    Some(out)
+}
+
+/// Why an argument list can't be passed to `execve`.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum ArgError {
+    /// There is no argument at all, so no `argv[0]`.
+    Empty,
+    /// The argument at this index holds a zero byte.
+    HasNul(usize),
+}
+
+/// Each argument as a C string, in order. The list must not be empty.
+pub fn c_strings(args: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, ArgError> {
+    if args.len() == 0 {
+        return Err(ArgError::Empty);
+    }
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut index: usize = 0;
+    for arg in args {
+        match c_string(arg) {
+            Some(c) => out.push(c),
+            None => return Err(ArgError::HasNul(index)),
+        }
+        index = index.saturating_add(1);
+    }
+    Ok(out)
+}
