@@ -7,6 +7,8 @@ pub const MAX_POLL_MS: i32 = 2147483647;
 /// ends before the deadline, and at most [`MAX_POLL_MS`].
 pub fn poll_ms(left_ns: u64) -> i32
     ensures { pos 0 ≤ℤ result }
+    ensures rounded_up { left_ns ≤ 2147483647000000 → result ≡ pos ((left_ns + 999999) / 1000000) }
+    ensures capped { 2147483647000000 < left_ns → result ≡ pos 2147483647 }
 {
     let ms = left_ns / 1_000_000;
     let rounded = if left_ns % 1_000_000 != 0 { ms.saturating_add(1) } else { ms };
