@@ -17,12 +17,32 @@ use crate::ffi;
 pub enum WaitError {
     /// `waitpid` failed. glibc's error number isn't read (see the README).
     Wait,
-    /// `poll` failed with this error number.
+    /// `poll` or `epoll` failed with this error number.
     Poll(i32),
     /// Reading a pipe failed with this error number.
     Read(i32),
     /// The monotonic clock couldn't be read.
     Clock,
+}
+
+/// Errors from feeding stdin while capturing the child's output.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum InputError {
+    /// Nonempty input was supplied without an owned stdin pipe.
+    NoPipe,
+    /// Writing to the pipe failed with this error number.
+    Write(i32),
+    /// Waiting for an event, reading output or waiting for exit failed.
+    Wait(WaitError),
+}
+
+/// How far a call to `write_input` got.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum InputProgress {
+    Written,
+    /// The child closed its read end. The unsent suffix is still in the caller's slice.
+    Closed,
+    TimedOut,
 }
 
 /// Why a signal wasn't sent.
@@ -148,6 +168,46 @@ pub fn wait_readable(descriptors: &[u32], timeout_ms: i32) -> Result<Vec<bool>, 
             }
         }
     }
+}
+
+// A level-triggered watch for the input phase. Each turn handles one ready
+// pipe, so a busy output cannot starve the other output or the writer.
+const INPUT: u8 = 0;
+const OUTPUT: u8 = 1;
+const ERRORS: u8 = 2;
+const EPOLLOUT: u8 = 4;
+const EPOLLIN: u8 = 1;
+const PIPE_BUF: usize = 4096;
+const EIO: i32 = 5;
+const EPIPE: i32 = 32;
+const EAGAIN: i32 = 11;
+
+#[partial]
+#[unconfined]
+fn watch(events: &Fd, pipe: &Fd, tag: u8) -> Result<(), WaitError> {
+    let interest = if tag == INPUT { EPOLLOUT } else { EPOLLIN };
+    // x86-64 Linux packs the event mask and eight bytes of user data.
+    let event = [interest, 0, 0, 0, tag, 0, 0, 0, 0, 0, 0, 0];
+    let answer = linux::epoll_ctl_add(events.number(), 1, pipe.number(), Some(&event));
+    match fd::error_of(answer) {
+        Some(e) => Err(WaitError::Poll(e)),
+        None => Ok(()),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn read_ready(pipe: &mut Option<Fd>, buffer: &mut Buffer, chunk: &mut [u8]) -> Result<(), WaitError> {
+    let n = match pipe {
+        Some(f) => f.read(chunk).map_err(WaitError::Read)?,
+        None => return Ok(()),
+    };
+    if n == 0 {
+        *pipe = None;
+    } else if let Some(piece) = chunk.get(..n) {
+        buffer.push(piece);
+    }
+    Ok(())
 }
 
 impl Child {
@@ -299,6 +359,95 @@ impl Child {
         }
     }
 
+    /// Write one borrowed chunk without closing stdin. Read both outputs as
+    /// they become ready. Advance `input` only by bytes accepted by the pipe.
+    /// On timeout, pass the remaining slice and the same buffers to resume.
+    #[partial]
+    #[unconfined]
+    pub fn write_input(&mut self, input: &mut &[u8], out: &mut Buffer, err: &mut Buffer,
+        deadline: Option<Instant>) -> Result<InputProgress, InputError> {
+        if input.is_empty() {
+            return Ok(InputProgress::Written);
+        }
+        let writer = match &self.stdin {
+            Some(f) => f,
+            None => return Err(InputError::NoPipe),
+        };
+        let answer = linux::epoll_create1(0x80000); // EPOLL_CLOEXEC
+        if let Some(e) = fd::error_of(answer) {
+            return Err(InputError::Wait(WaitError::Poll(e)));
+        }
+        let events = match u32::try_from(answer) {
+            Ok(number) => Fd::own(number),
+            Err(_) => return Err(InputError::Wait(WaitError::Poll(EIO))),
+        };
+        watch(&events, writer, INPUT).map_err(InputError::Wait)?;
+        if let Some(f) = &self.stdout {
+            watch(&events, f, OUTPUT).map_err(InputError::Wait)?;
+        }
+        if let Some(f) = &self.stderr {
+            watch(&events, f, ERRORS).map_err(InputError::Wait)?;
+        }
+        let mut chunk: Vec<u8> = Vec::new();
+        chunk.resize(CHUNK, 0);
+        while !input.is_empty() {
+            let ms = match poll_timeout(deadline).map_err(InputError::Wait)? {
+                Some(ms) => ms,
+                None => return Ok(InputProgress::TimedOut),
+            };
+            let mut event = [0u8; 12];
+            let answer = linux::epoll_wait(events.number(), &mut event, 1, ms.cast_unsigned());
+            match fd::error_of(answer) {
+                Some(fd::EINTR) => continue,
+                Some(e) => return Err(InputError::Wait(WaitError::Poll(e))),
+                None => {}
+            }
+            if answer == 0 {
+                continue;
+            }
+            match event[4] {
+                INPUT => {
+                    // This is the only writer. After EPOLLOUT a write of at
+                    // most PIPE_BUF fits without waiting for another read.
+                    let bytes = *input;
+                    let part = bytes.get(..PIPE_BUF).unwrap_or(bytes);
+                    let wrote = linux::write(writer.number(), part);
+                    match fd::error_of(wrote) {
+                        Some(fd::EINTR) | Some(EAGAIN) => continue,
+                        Some(EPIPE) => {
+                            self.stdin = None;
+                            return Ok(InputProgress::Closed);
+                        }
+                        Some(e) => return Err(InputError::Write(e)),
+                        None => {}
+                    }
+                    if wrote <= 0 || wrote as usize > part.len() {
+                        return Err(InputError::Write(EIO));
+                    }
+                    *input = bytes.get(wrote as usize..).ok_or(InputError::Write(EIO))?;
+                }
+                OUTPUT => read_ready(&mut self.stdout, out, &mut chunk).map_err(InputError::Wait)?,
+                _ => read_ready(&mut self.stderr, err, &mut chunk).map_err(InputError::Wait)?,
+            }
+        }
+        Ok(InputProgress::Written)
+    }
+
+    /// Write the final input, close stdin, drain both outputs and wait for exit.
+    /// A single absolute deadline covers all phases. Like Python's communicate,
+    /// ignore a broken stdin pipe and discard any input the child declined.
+    #[partial]
+    #[unconfined]
+    pub fn communicate_with_input(&mut self, input: &mut &[u8], out: &mut Buffer, err: &mut Buffer,
+        deadline: Option<Instant>) -> Result<Progress, InputError> {
+        match self.write_input(input, out, err, deadline)? {
+            InputProgress::TimedOut => return Ok(Progress::TimedOut),
+            InputProgress::Closed => *input = b"",
+            InputProgress::Written => self.stdin = None,
+        }
+        self.communicate(out, err, deadline).map_err(InputError::Wait)
+    }
+
     /// Reads its standard output and error (those that are pipes) into `out` and `err`
     /// until both reach their end, then waits for it to end; all before `deadline`.
     ///
@@ -342,27 +491,10 @@ impl Child {
                     Some(w) => *w,
                     None => 0,
                 };
-                let pipe = if stream == 1 { &self.stdout } else { &self.stderr };
-                let got = match pipe {
-                    Some(f) => f.read(chunk.as_mut_slice()),
-                    None => Ok(0),
-                };
-                let n = match got {
-                    Ok(n) => n,
-                    Err(e) => return Err(WaitError::Read(e)),
-                };
-                if n == 0 {
-                    if stream == 1 {
-                        self.stdout = None;
-                    } else {
-                        self.stderr = None;
-                    }
-                } else if let Some(piece) = chunk.get(..n) {
-                    if stream == 1 {
-                        out.push(piece);
-                    } else {
-                        err.push(piece);
-                    }
+                if stream == 1 {
+                    read_ready(&mut self.stdout, out, &mut chunk)?;
+                } else {
+                    read_ready(&mut self.stderr, err, &mut chunk)?;
                 }
             }
         }

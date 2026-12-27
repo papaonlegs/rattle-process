@@ -6,15 +6,15 @@
 //!   process_tool run [OPTIONS] -- PROGRAM [ARGS...]
 //!       Starts PROGRAM and reports what happened, one `key value` per line.
 //!       --cwd DIR  --env NAME=VALUE  --session  --group  --stdin null|inherit|pipe
-//!       --stdout pipe|null|inherit  --stderr pipe|null|inherit  --input TEXT
-//!       --timeout-ms N (then SIGTERM to the group)  --grace-ms N (then SIGKILL)
+//!       --stdout pipe|null|inherit  --stderr pipe|null|inherit  --input TEXT | --input-stdin
+//!       --timeout-ms N  --resume-ms N (retry once)  --grace-ms N (SIGTERM to SIGKILL)
 //!       --head N  --tail N  (how much of stdout / stderr to keep)
 //!       --arg0 NAME
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
-use rattle_process::{Child, Command, Group, Progress, SpawnError, Stdio};
+use rattle_process::{Child, Command, Group, InputError, Progress, SpawnError, Stdio};
 use rattle_process_core::capture::{self, Buffer, Keep};
 use rattle_process_core::cstr::ArgError;
 use rattle_process_core::env::{self, EnvError};
@@ -304,7 +304,8 @@ fn run(args: &Vec<Vec<u8>>) -> u8 {
     let mut stdin = Stdio::Inherit;
     let mut stdout = Stdio::Pipe;
     let mut stderr = Stdio::Pipe;
-    let mut input: Option<Vec<u8>> = None;
+    let mut input: Vec<u8> = Vec::new();
+    let mut resume_ms: i64 = -1;
     let mut timeout_ms: i64 = -1;
     let mut grace_ms: i64 = 10_000;
     let mut keep_out = Keep::All;
@@ -322,6 +323,12 @@ fn run(args: &Vec<Vec<u8>>) -> u8 {
         } else if a == b"--group" {
             group = Group::NewGroup;
             k += 1;
+        } else if a == b"--input-stdin" {
+            if std::io::stdin().read_to_end(&mut input).is_err() {
+                return 1;
+            }
+            stdin = Stdio::Pipe;
+            k += 1;
         } else {
             if a == b"--cwd" {
                 cwd = Some(v);
@@ -334,10 +341,12 @@ fn run(args: &Vec<Vec<u8>>) -> u8 {
             } else if a == b"--stderr" {
                 stderr = stdio_of(&v);
             } else if a == b"--input" {
-                input = Some(v);
+                input = v;
                 stdin = Stdio::Pipe;
             } else if a == b"--timeout-ms" {
                 timeout_ms = int(&v);
+            } else if a == b"--resume-ms" {
+                resume_ms = int(&v);
             } else if a == b"--grace-ms" {
                 grace_ms = int(&v);
             } else if a == b"--head" {
@@ -391,31 +400,36 @@ fn run(args: &Vec<Vec<u8>>) -> u8 {
         }
     };
     line(&mut out, b"pid", &dec(i64::from(child.id())));
-    if let Some(mut pipe_in) = child.take_stdin() {
-        if let Some(text) = &input {
-            let _ = pipe_in.write_all(text);
-        }
-        drop(pipe_in);
-    }
+    let mut remaining = input.as_slice();
     let mut so = Buffer::new(keep_out);
     let mut se = Buffer::new(keep_err);
-    let mut timed_out = false;
-    let mut progress = child.communicate(&mut so, &mut se, deadline_after(timeout_ms));
+    let mut progress = child.communicate_with_input(&mut remaining, &mut so, &mut se, deadline_after(timeout_ms));
+    let timed_out = matches!(progress, Ok(Progress::TimedOut));
+    if timed_out && resume_ms >= 0 {
+        line(&mut out, b"remaining", &dec(i64::try_from(remaining.len()).unwrap_or(-1)));
+        progress = child.communicate_with_input(&mut remaining, &mut so, &mut se, deadline_after(resume_ms));
+    }
     if let Ok(Progress::TimedOut) = progress {
-        timed_out = true;
-        let sent = child.signal_group(signal::SIGTERM);
+        // Cancellation is the caller's choice. Do not feed any more bytes.
+        drop(child.take_stdin());
+        let sent = if child.group().is_some() { child.signal_group(signal::SIGTERM) } else { child.signal(signal::SIGTERM) };
         line(&mut out, b"term", if sent.is_ok() { b"ok" } else { b"failed" });
-        progress = child.communicate(&mut so, &mut se, deadline_after(grace_ms));
+        progress = child.communicate(&mut so, &mut se, deadline_after(grace_ms)).map_err(InputError::Wait);
         if let Ok(Progress::TimedOut) = progress {
-            let sent = child.signal_group(signal::SIGKILL);
+            let sent = if child.group().is_some() { child.signal_group(signal::SIGKILL) } else { child.signal(signal::SIGKILL) };
             line(&mut out, b"kill", if sent.is_ok() { b"ok" } else { b"failed" });
-            progress = child.communicate(&mut so, &mut se, None);
+            progress = child.communicate(&mut so, &mut se, None).map_err(InputError::Wait);
         }
     }
     match progress {
         Ok(Progress::Exited(s)) => line(&mut out, b"status", &status_text(s)),
         Ok(Progress::TimedOut) => line(&mut out, b"status", b"timeout"),
-        Err(_) => line(&mut out, b"status", b"error"),
+        Err(_) => {
+            drop(child.take_stdin());
+            let _ = child.signal(signal::SIGKILL);
+            let _ = child.wait();
+            line(&mut out, b"status", b"error");
+        }
     }
     line(&mut out, b"timedout", if timed_out { b"1" } else { b"0" });
     line(&mut out, b"stdout", &hex(so.bytes()));

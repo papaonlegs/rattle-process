@@ -23,7 +23,7 @@ SH = "/bin/sh"
 
 
 def rattle(argv, env=None, cwd=None, session=False, group=False, input=None, timeout_ms=None, grace_ms=None,
-           head=None, tail=None, stdin=None, arg0=None):
+           head=None, tail=None, stdin=None, arg0=None, resume_ms=None, stdout=None, stderr=None):
     cmd = [TOOL, "run"]
     for k, v in (env or {}).items():
         cmd += ["--env", f"{k}={v}"]
@@ -33,8 +33,17 @@ def rattle(argv, env=None, cwd=None, session=False, group=False, input=None, tim
         cmd += ["--session"]
     if group:
         cmd += ["--group"]
-    if input is not None:
+    binary = isinstance(input, bytes)
+    if binary:
+        cmd += ["--input-stdin"]
+    elif input is not None:
         cmd += ["--input", input]
+    if resume_ms is not None:
+        cmd += ["--resume-ms", str(resume_ms)]
+    if stdout:
+        cmd += ["--stdout", stdout]
+    if stderr:
+        cmd += ["--stderr", stderr]
     if stdin:
         cmd += ["--stdin", stdin]
     if timeout_ms is not None:
@@ -48,7 +57,9 @@ def rattle(argv, env=None, cwd=None, session=False, group=False, input=None, tim
     if arg0 is not None:
         cmd += ["--arg0", arg0]
     cmd += ["--"] + list(argv)
-    out = subprocess.run(cmd, capture_output=True, check=True, stdin=subprocess.DEVNULL).stdout.decode()
+    # A regression in pipe scheduling must fail this test rather than hang CI.
+    feed = {"input": input} if binary else {"stdin": subprocess.DEVNULL}
+    out = subprocess.run(cmd, capture_output=True, check=True, timeout=30, **feed).stdout.decode()
     got = {}
     for line in out.splitlines():
         k, _, v = line.partition(" ")
@@ -72,7 +83,7 @@ def python(argv, env=None, cwd=None, session=False, group=False, input=None, tim
         return {"error": f"exec {e.errno}"}
     timed_out = False
     try:
-        out, err = p.communicate(input=input.encode() if input is not None else None,
+        out, err = p.communicate(input=input.encode() if isinstance(input, str) else input,
                                  timeout=None if timeout_ms is None else timeout_ms / 1000)
     except subprocess.TimeoutExpired:
         timed_out = True
@@ -176,6 +187,82 @@ def test_stdin():
     same(["/bin/cat"], env=ENV, stdin="null")
     big = "x" * 100_000  # one argument of the tool, under MAX_ARG_STRLEN
     same([SH, "-c", "wc -c"], env=ENV, input=big)
+
+
+# More than a pipe can hold, with NULs and an unaligned final write.
+PAYLOAD = bytes(range(256)) * 8192 + b"end"
+
+
+def test_output_before_input():
+    # The child fills both pipes before reading a byte. Writing all the input
+    # first (or neglecting either output) deadlocks.
+    script = """
+import hashlib, sys
+sys.stdout.buffer.write(b'x' * 262144)
+sys.stdout.buffer.flush()
+sys.stderr.buffer.write(b'y' * 262144)
+sys.stderr.buffer.flush()
+data = sys.stdin.buffer.read()
+print(hashlib.sha256(data).hexdigest(), file=sys.stderr)
+"""
+    got, _ = same([sys.executable, "-c", script], env=ENV, input=PAYLOAD, head=9, tail=65)
+    assert got["stdout_total"] == "262144" and got["stderr_total"] == "262209", got
+
+
+def test_echo_during_input_and_eof():
+    # Each stream alternates many reads and writes. The last line requires EOF.
+    script = """
+import os
+while data := os.read(0, 2048):
+    os.write(1, data)
+    os.write(2, data)
+os.write(2, b'done')
+"""
+    got, _ = same([sys.executable, "-c", script], env=ENV, input=PAYLOAD, head=4097, tail=4097)
+    assert int(got["stdout_total"]) == len(PAYLOAD)
+    assert int(got["stderr_total"]) == len(PAYLOAD) + 4
+
+
+def test_early_input_close_still_drains_outputs():
+    script = "import os; os.close(0); os.write(1, b'out'); os.write(2, b'err'); raise SystemExit(7)"
+    got, _ = same([sys.executable, "-c", script], env=ENV, input=PAYLOAD)
+    assert got["status"] == "E 7 7" and got["stdout"] == b"out" and got["stderr"] == b"err"
+
+
+def test_input_after_outputs_close():
+    script = "import os, sys; os.close(1); os.close(2); raise SystemExit(len(sys.stdin.buffer.read()) % 256)"
+    got, _ = same([sys.executable, "-c", script], env=ENV, input=PAYLOAD)
+    assert got["status"] == "E 3 3"
+    got = rattle(["/bin/cat"], input=PAYLOAD, stdout="null", stderr="null")
+    assert got["status"] == "E 0 0"
+
+
+def test_stalled_input_times_out():
+    got = rattle([sys.executable, "-c", "import time; time.sleep(60)"], env=ENV,
+                 input=PAYLOAD, timeout_ms=300, session=True)
+    assert got["timedout"] == "1" and got["term"] == "ok" and got["status"].startswith("S 15"), got
+
+
+def test_resume_partial_input_without_replay():
+    script = """
+import hashlib, os, sys, time
+os.write(1, b'before')
+os.write(2, b'error')
+time.sleep(1.5)
+print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())
+"""
+    argv = [sys.executable, "-c", script]
+    got = rattle(argv, env=ENV, input=PAYLOAD, timeout_ms=500, resume_ms=10000)
+    assert got["timedout"] == "1" and "term" not in got, got
+    assert 0 < int(got["remaining"]) < len(PAYLOAD), got
+    expected = python(argv, env=ENV, input=PAYLOAD)
+    assert got["status"] == "E 0 0"
+    assert (got["stdout"], got["stderr"]) == (expected["stdout"], expected["stderr"])
+
+
+def test_empty_input_closes_pipe_and_missing_pipe_rejects_data():
+    same(["/bin/cat"], input=b"")
+    assert rattle(["/bin/true"], input=b"data", stdin="null")["status"] == "error"
 
 
 def test_big_output_is_bounded():

@@ -30,6 +30,45 @@ match child.communicate(&mut out, &mut err, deadline)? {
 | `rattle_process` | `//:rattle_process` | The shell: `Command`, `Child`, `Fd`. `#[partial] #[unconfined]`, through glibc |
 | `process_tool` | `//tool` | Test driver for `tests/` |
 
+## Feeding a child that also produces output
+
+Use `communicate_with_input` for a final slice of bytes. It writes to the child's stdin
+while draining stdout and stderr. This also works when a child fills its output pipes
+before it reads any input. The original `communicate` still leaves stdin to the caller.
+
+```rust
+use rattle_process::{Buffer, Command, Keep, Progress, Stdio};
+
+let mut child = Command::new(b"/bin/cat")
+    .stdin(Stdio::Pipe).stdout(Stdio::Pipe).stderr(Stdio::Pipe)
+    .spawn()?;
+let mut remaining: &[u8] = b"hello\0world";
+let mut out = Buffer::new(Keep::Head(65536));
+let mut err = Buffer::new(Keep::Tail(4096));
+let progress = child.communicate_with_input(&mut remaining, &mut out, &mut err, deadline)?;
+if let Progress::TimedOut = progress {
+    // Resume with the same remaining slice and buffers, or cancel and reap.
+    child.communicate_with_input(&mut remaining, &mut out, &mut err, next_deadline)?;
+}
+```
+
+- A single absolute `Option<Instant>` covers input, output and exit. On `TimedOut`
+  the child stays live or awaitable. The remaining slice starts at the first unsent
+  byte. Reuse it even when empty, as output or the exit status may still be pending.
+- For a stream of chunks, call `write_input` with the same arguments on each earlier
+  chunk. `InputProgress::Written` leaves stdin open. `TimedOut` lets you resume that
+  chunk. `Closed` leaves its unsent suffix visible and closes stdin. Stop feeding input
+  and call `communicate` to collect the rest of the output and the status.
+- `communicate_with_input` closes stdin even for empty input. Like Python, it discards
+  any suffix after a broken pipe and still drains both outputs. Supplying nonempty
+  input without an owned stdin pipe gives `InputError::NoPipe`.
+- On cancellation, drop `child.take_stdin()`, signal the child (or its own group),
+  then call `communicate` to drain and reap it. A timeout alone never sends a signal.
+- The library borrows the input. During input it watches all owned pipes with
+  level-triggered `epoll` and processes one ready descriptor at a time. The sole
+  writer sends at most Linux `PIPE_BUF` (4096 bytes) after a writable event. Capture
+  limits apply throughout. A full capture buffer still permits the pipe to drain.
+
 ## Why a library, and why glibc
 
 Rattle's std has no `fork`, `vfork`, `clone` (other than the runtime's own for threads),
@@ -38,7 +77,7 @@ is allowed only in `core`, `alloc`, `os` and `std` (the resolver's `OnlyInLibrar
 link checks each call against the platform's table (`logic/linux/signatures`), which has none
 of these. What plain Rattle does have is `extern "C"`. So this crate calls glibc's
 `posix_spawn` family, `waitpid` and `kill`, and uses std's own wrappers for everything else
-(`pipe2`, `pidfd_open`, `poll`, `read`, `write`, `close`, `fcntl`). There is no Rust-dialect
+(`pipe2`, `pidfd_open`, `poll`, `epoll`, `read`, `write`, `close`, `fcntl`). There is no Rust-dialect
 code and no C file: a crate with `cc_deps = []` links against libc only.
 
 `posix_spawn` and not `fork`: after a `fork` in a threaded program only async-signal-safe code
@@ -108,8 +147,11 @@ these axioms.
   and then `SIGKILL` to a group with a sleeper that ignores `SIGTERM`, after which nothing of
   the group is left.
 
-**Not done**: writing standard input while reading output (take the pipe and write it first, or
-use a file); `Stdio` from an owned file (give its descriptor); a user, group, umask or resource
+The live suite also covers binary input above pipe capacity, output before and during
+input, early stdin or output closure, a blocked input deadline, resuming a partial write
+and empty or missing input pipes.
+
+**Not done**: `Stdio` from an owned file (give its descriptor); a user, group, umask or resource
 limits for the child; other targets than x86-64 glibc; musl (the struct sizes differ).
 
 ## Building
