@@ -114,9 +114,11 @@ in C (`clone(CLONE_VM | CLONE_VFORK)`), and reports a failed `execve` as an erro
 **Proved** (Rattle checks it on every build):
 
 - `rattle_process_core` is `#![total]`: every function ends, never panics and does no IO. Its
-  contracts: `path::quiet_miss` (an `ENOENT` keeps the search quiet), `path::search_error` (no
-  loud error means the last one), `signal::is_valid` (`SIGTERM` is valid) and
-  `timing::poll_ms` (never negative). Everything else in the core is tested, not proved.
+  contracts: `path::quiet_miss` (true for `ENOENT` and `ENOTDIR`, false for any other number),
+  `path::search_error` (the first loud error, or the last one if there was none),
+  `signal::is_valid` (true from 0 to 64 and nowhere else) and `timing::poll_ms` (the time in
+  milliseconds, rounded up and at most `MAX_POLL_MS`). Everything else in the core is tested, not
+  proved.
 - `rattle_process` is a proved crate of `#[partial] #[unconfined]` functions: every index,
   every piece of arithmetic and every precondition of std's system-call wrappers in it is proved,
   including `poll`'s (`proofs/Lib.antt`). That it ends and doesn't panic is not proved.

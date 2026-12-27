@@ -17,7 +17,8 @@ pub const MAX: i32 = 64;
 
 /// Whether `kill` takes this number: 0 (which only checks) or a signal.
 pub fn is_valid(signal: i32) -> bool
-    ensures { (signal ≡ pos 15) → result ≡ true }
+    ensures takes { (pos 0 ≤ℤ signal) → (signal ≤ℤ pos 64) → result ≡ true }
+    ensures no_other { result ≡ true → (pos 0 ≤ℤ signal) × (signal ≤ℤ pos 64) }
 {
     signal >= 0 && signal <= MAX
 }

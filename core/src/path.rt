@@ -75,7 +75,9 @@ pub fn candidates(program: &[u8], path: Option<&[u8]>) -> Vec<Vec<u8>> {
 
 /// Whether a failed `execve` lets the search go on without remembering the error.
 pub fn quiet_miss(errno: i32) -> bool
-    ensures { (errno ≡ pos 2) → result ≡ true }
+    ensures missing { (errno ≡ pos 2) → result ≡ true }
+    ensures not_a_directory { (errno ≡ pos 20) → result ≡ true }
+    ensures no_other { ¬ (errno ≡ pos 2) → ¬ (errno ≡ pos 20) → result ≡ false }
 {
     errno == ENOENT || errno == ENOTDIR
 }
@@ -83,7 +85,8 @@ pub fn quiet_miss(errno: i32) -> bool
 /// The error a search reports, as `_posixsubprocess` chooses it: the first error that
 /// wasn't a quiet miss, or else the last error. `first_loud` is 0 if there was none.
 pub fn search_error(first_loud: i32, last: i32) -> i32
-    ensures { (first_loud ≡ pos 0) → result ≡ last }
+    ensures none_loud { (first_loud ≡ pos 0) → result ≡ last }
+    ensures loud { ¬ (first_loud ≡ pos 0) → result ≡ first_loud }
 {
     if first_loud != 0 { first_loud } else { last }
 }
