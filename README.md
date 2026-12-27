@@ -45,10 +45,14 @@ let mut child = Command::new(b"/bin/cat")
 let mut remaining: &[u8] = b"hello\0world";
 let mut out = Buffer::new(Keep::Head(65536));
 let mut err = Buffer::new(Keep::Tail(4096));
-let progress = child.communicate_with_input(&mut remaining, &mut out, &mut err, deadline)?;
+let mut progress = child.communicate_with_input(&mut remaining, &mut out, &mut err, deadline)?;
 if let Progress::TimedOut = progress {
     // Resume with the same remaining slice and buffers, or cancel and reap.
-    child.communicate_with_input(&mut remaining, &mut out, &mut err, next_deadline)?;
+    progress = child.communicate_with_input(&mut remaining, &mut out, &mut err, next_deadline)?;
+}
+match progress {
+    Progress::Exited(status) => { /* status::returncode(status) */ }
+    Progress::TimedOut => { /* it still runs: resume again, or cancel and reap */ }
 }
 ```
 
@@ -141,8 +145,8 @@ these axioms.
   16-bit ones and 5,000 random, against `os.W*` and `Popen`'s `returncode`), 3,000 environment
   entries, 3,000 head/tail captures, and 3,008 cases of the rules written from C sources
   (`_posixsubprocess.c`'s error choice, `poll` timeouts, `sigset_t` bits).
-- `test_live.py`: 11 scenarios run through `rattle_process` and through `subprocess.Popen` on
-  the same programs, compared: exit codes and signals, environment order, argv with odd bytes,
+- `test_live.py`: 18 scenarios run through `rattle_process`, 15 of them also through
+  `subprocess.Popen` on the same programs, and compared: exit codes and signals, environment order, argv with odd bytes,
   working directories and relative programs, the search errors (`ENOENT`, `ENOTDIR`, `EACCES`,
   `ENOEXEC`, mixed), standard input from a pipe and `/dev/null`, 50 MB of output kept bounded,
   only descriptors 0 to 2 in the child, sessions and groups, and a timeout that sends `SIGTERM`
