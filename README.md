@@ -145,13 +145,13 @@ these axioms.
   16-bit ones and 5,000 random, against `os.W*` and `Popen`'s `returncode`), 3,000 environment
   entries, 3,000 head/tail captures, and 3,008 cases of the rules written from C sources
   (`_posixsubprocess.c`'s error choice, `poll` timeouts, `sigset_t` bits).
-- `test_live.py`: 18 scenarios run through `rattle_process`, 15 of them also through
-  `subprocess.Popen` on the same programs, and compared: exit codes and signals, environment order, argv with odd bytes,
-  working directories and relative programs, the search errors (`ENOENT`, `ENOTDIR`, `EACCES`,
-  `ENOEXEC`, mixed), standard input from a pipe and `/dev/null`, 50 MB of output kept bounded,
-  only descriptors 0 to 2 in the child, sessions and groups, and a timeout that sends `SIGTERM`
-  and then `SIGKILL` to a group with a sleeper that ignores `SIGTERM`, after which nothing of
-  the group is left.
+- `test_live.py`: 18 scenarios run through `rattle_process`, 16 of them also through
+  `subprocess.Popen` on the same programs: exit codes and signals, environment order, argv
+  with odd bytes, working directories and relative programs, the search errors (`ENOENT`,
+  `ENOTDIR`, `EACCES`, `ENOEXEC`, mixed), standard input from a pipe and `/dev/null`, 50 MB of
+  output kept bounded, only descriptors 0 to 2 in the child, sessions and groups, and a
+  timeout that sends `SIGTERM` and then `SIGKILL` to a group with a sleeper that ignores
+  `SIGTERM`, after which nothing of the group is left.
 
 The live suite also covers binary input above pipe capacity, output before and during
 input, early stdin or output closure, a blocked input deadline, resuming a partial write
